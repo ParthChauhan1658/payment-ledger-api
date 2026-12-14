@@ -7,6 +7,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import com.paymentledger.idempotency.IdempotencyKeyReusedException;
 import com.paymentledger.ledger.AccountNotFoundException;
 import com.paymentledger.ledger.CurrencyMismatchException;
 
@@ -24,6 +25,12 @@ public class ApiExceptionHandler {
     @ResponseStatus(HttpStatus.BAD_REQUEST)
     public Map<String, String> invalidRequest() {
         return Map.of("error", "invalid_request");
+    }
+
+    @ExceptionHandler(IdempotencyKeyReusedException.class)
+    @ResponseStatus(HttpStatus.UNPROCESSABLE_ENTITY)
+    public Map<String, String> idempotencyKeyReused() {
+        return Map.of("error", "idempotency_key_reused_with_different_params");
     }
 
     @ExceptionHandler(CurrencyMismatchException.class)

@@ -12,6 +12,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -95,6 +97,19 @@ class JournalBalanceConstraintTest {
                 WHERE transaction_id = ? AND entry_type = 'CREDIT'
                 """);
         assertThat(entryCount()).isEqualTo(2);
+    }
+
+    /** Balanced as far as the trigger can tell, so only the CHECK constraint can stop these. */
+    @ParameterizedTest
+    @ValueSource(longs = {-100, 0})
+    void balancedLegsThatAreNotPositiveAreRejected(long amount) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            assertThatThrownBy(() -> insert(connection, customer, "DEBIT", amount))
+                    .isInstanceOfSatisfying(SQLException.class,
+                            e -> assertThat(e.getSQLState()).isEqualTo(CHECK_VIOLATION))
+                    .hasMessageContaining("journal_entries_amount_positive");
+        }
+        assertThat(entryCount()).isZero();
     }
 
     @Test

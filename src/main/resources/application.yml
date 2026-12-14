@@ -5,4 +5,11 @@ spring:
     url: jdbc:postgresql://localhost:${LEDGER_DB_PORT:5433}/ledger
     username: ledger
     password: ledger
+  jackson:
+    # Money must arrive exactly as written: no 500.5 -> 500 and no "500" -> 500.
+    deserialization:
+      accept-float-as-int: false
+      fail-on-trailing-tokens: true
+    mapper:
+      allow-coercion-of-scalars: false
 
