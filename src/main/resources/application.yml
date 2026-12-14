@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: payment-ledger-api
+  datasource:
+    url: jdbc:postgresql://localhost:${LEDGER_DB_PORT:5433}/ledger
+    username: ledger
+    password: ledger
+

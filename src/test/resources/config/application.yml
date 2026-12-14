@@ -1,0 +1,4 @@
+# Overrides only what differs from the main application.yml.
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:${LEDGER_DB_PORT:5433}/ledger_test
