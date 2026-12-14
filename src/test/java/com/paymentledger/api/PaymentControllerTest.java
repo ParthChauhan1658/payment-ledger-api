@@ -251,6 +251,7 @@ class PaymentControllerTest {
     /**
      * The race the unique constraint exists for, forced deterministically: a request passes the
      * "does this key exist?" check while the first charge for the key is still uncommitted.
+     * The first charge here takes no Redis lock, as if the lock had expired or Redis had lost it.
      */
     @Test
     void duplicateArrivingBeforeTheFirstCommitsGetsTheFirstResult() throws Exception {
@@ -285,6 +286,33 @@ class PaymentControllerTest {
         });
 
         assertThat(duplicate.get(10, TimeUnit.SECONDS).getStatus()).isEqualTo(201);
+        assertThat(transactionCount()).isEqualTo(1);
+        assertThat(entryCount()).isEqualTo(2);
+    }
+
+    @Test
+    void duplicateOfARequestStillInFlightIs409() throws Exception {
+        String body = body(300, "inr");
+        CompletableFuture<MockHttpServletResponse> first = new CompletableFuture<>();
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
+            // An uncommitted row on the same key keeps the first request in flight, holding its lock.
+            ledger.charge(key, idempotency.hash(body.getBytes()), customer, merchant, 300, "inr", Map.of())
+                    .orElseThrow();
+            sendInBackground(body, first);
+            awaitBlockedInsert(first);
+
+            try {
+                expectError(charge(key, body), 409, "request_in_progress");
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+            tx.setRollbackOnly();
+        });
+
+        assertThat(first.get(10, TimeUnit.SECONDS).getStatus()).isEqualTo(201);
+        // Once the first request is done the lock is gone, and a retry gets its result.
+        charge(key, body).andExpect(status().isCreated());
         assertThat(transactionCount()).isEqualTo(1);
         assertThat(entryCount()).isEqualTo(2);
     }

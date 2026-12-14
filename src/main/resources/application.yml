@@ -5,6 +5,13 @@ spring:
     url: jdbc:postgresql://localhost:${LEDGER_DB_PORT:5433}/ledger
     username: ledger
     password: ledger
+  data:
+    redis:
+      host: localhost
+      port: ${LEDGER_REDIS_PORT:6380}
+      # Kept short: if Redis is down, charges carry on without it and should not stall waiting.
+      timeout: 500ms
+      connect-timeout: 500ms
   jackson:
     # Money must arrive exactly as written: no 500.5 -> 500 and no "500" -> 500.
     deserialization:

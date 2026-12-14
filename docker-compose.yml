@@ -20,7 +20,7 @@ services:
       timeout: 3s
       retries: 30
 
-  # Not used until build step 3 (idempotency lock).
+  # Idempotency lock.
   redis:
     image: redis:7-alpine
     ports:

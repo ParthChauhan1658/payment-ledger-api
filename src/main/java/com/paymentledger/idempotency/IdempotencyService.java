@@ -22,6 +22,7 @@ import com.paymentledger.ledger.Transaction;
 /**
  * Makes a charge happen at most once per idempotency key. The guarantee comes from the UNIQUE
  * constraint on {@code transactions.idempotency_key}; the stored row doubles as the cached response.
+ * The Redis lock in front of it only spares the database duplicates that arrive at the same time.
  */
 @Service
 public class IdempotencyService {
@@ -30,7 +31,10 @@ public class IdempotencyService {
 
     private final ObjectMapper objectMapper;
 
-    public IdempotencyService(LedgerService ledger, ObjectMapper objectMapper) {
+    private final IdempotencyLock lock;
+
+    public IdempotencyService(LedgerService ledger, ObjectMapper objectMapper, IdempotencyLock lock) {
+        this.lock = lock;
         this.ledger = ledger;
         this.objectMapper = objectMapper;
     }
@@ -75,15 +79,16 @@ public class IdempotencyService {
     /**
      * Returns the transaction that owns {@code key}, running {@code work} to create it if there is none.
      *
+     * @throws RequestInProgressException if another request for {@code key} holds the lock
      * @param work creates the transaction and commits it, or returns empty without writing anything
      *             if another request has taken the key in the meantime
      */
     public Transaction execute(String key, String requestHash, Supplier<Optional<Transaction>> work) {
-        return existing(key, requestHash)
+        return lock.whileLocked(key, () -> existing(key, requestHash)
                 .or(work)
-                // Lost the race: the winner has committed by now, so its row is visible.
+                // Lost the race despite the lock: the winner has committed by now, so its row is visible.
                 .or(() -> existing(key, requestHash))
-                .orElseThrow(() -> new IllegalStateException("idempotency key is taken but has no row"));
+                .orElseThrow(() -> new IllegalStateException("idempotency key is taken but has no row")));
     }
 
     private Optional<Transaction> existing(String key, String requestHash) {
