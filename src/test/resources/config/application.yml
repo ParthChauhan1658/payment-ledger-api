@@ -2,3 +2,5 @@
 spring:
   datasource:
     url: jdbc:postgresql://localhost:${LEDGER_DB_PORT:5433}/ledger_test
+    hikari:
+      minimum-idle: 1
