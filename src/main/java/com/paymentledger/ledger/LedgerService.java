@@ -15,6 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.paymentledger.webhook.WebhookOutbox;
 
 /**
  * The only code that writes to {@code journal_entries}.
@@ -29,14 +30,17 @@ public class LedgerService {
 
     private final ObjectMapper objectMapper;
 
-    public LedgerService(JdbcClient jdbc, ObjectMapper objectMapper) {
+    private final WebhookOutbox outbox;
+
+    public LedgerService(JdbcClient jdbc, ObjectMapper objectMapper, WebhookOutbox outbox) {
+        this.outbox = outbox;
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
     }
 
     /**
      * Moves {@code amount} from source to destination in one database transaction: the
-     * {@code transactions} row (PENDING), its two journal entries, then SUCCEEDED.
+     * {@code transactions} row (PENDING), its two journal entries, then SUCCEEDED and its webhook event.
      *
      * @return empty, having written nothing, if the idempotency key is already taken
      */
@@ -68,6 +72,7 @@ public class LedgerService {
         jdbc.sql("UPDATE transactions SET status = 'SUCCEEDED' WHERE id = :id")
                 .param("id", id)
                 .update();
+        outbox.chargeSucceeded(inserted.get(), sourceAccountId, destinationAccountId);
         return inserted;
     }
 

@@ -20,3 +20,12 @@ spring:
     mapper:
       allow-coercion-of-scalars: false
 
+ledger:
+  webhook:
+    # Where events are POSTed. Blank: they are recorded but not sent.
+    url: ${LEDGER_WEBHOOK_URL:}
+    # Signs each delivery. Required when a URL is set; keep it out of source control.
+    secret: ${LEDGER_WEBHOOK_SECRET:}
+    poll-interval: 1s
+    request-timeout: 5s
+    batch-size: 20

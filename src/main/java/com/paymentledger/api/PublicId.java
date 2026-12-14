@@ -6,7 +6,8 @@ import java.util.regex.Pattern;
 /** The database stores plain UUIDs; the API shows them with a type prefix, such as {@code acc_}. */
 public enum PublicId {
     ACCOUNT("acc_"),
-    TRANSACTION("txn_");
+    TRANSACTION("txn_"),
+    EVENT("evt_");
 
     // UUID.fromString alone accepts short forms such as "1-1-1-1-1".
     private static final Pattern CANONICAL_UUID =
