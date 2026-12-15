@@ -21,6 +21,17 @@ spring:
       allow-coercion-of-scalars: false
 
 ledger:
+  api:
+    # Every released version. A request naming any other gets 400 invalid_version. Add a line per release;
+    # quoted so YAML keeps each a string.
+    versions:
+      - "2026-12-10"
+    # The account's pinned version, used when a request names none. Must be released.
+    default-version: "2026-12-10"
+    # Clients with their own default, matched on the Client-Id request header, for example:
+    # clients:
+    #   - id: acme_web
+    #     version: "2026-03-01"
   webhook:
     # Where events are POSTed. Blank: they are recorded but not sent.
     url: ${LEDGER_WEBHOOK_URL:}

@@ -11,6 +11,7 @@ import com.paymentledger.idempotency.IdempotencyKeyReusedException;
 import com.paymentledger.idempotency.RequestInProgressException;
 import com.paymentledger.ledger.AccountNotFoundException;
 import com.paymentledger.ledger.CurrencyMismatchException;
+import com.paymentledger.version.InvalidVersionException;
 
 /** Errors are returned as {@code {"error": "<code>"}}. */
 @RestControllerAdvice
@@ -38,6 +39,12 @@ public class ApiExceptionHandler {
     @ResponseStatus(HttpStatus.UNPROCESSABLE_ENTITY)
     public Map<String, String> idempotencyKeyReused() {
         return Map.of("error", "idempotency_key_reused_with_different_params");
+    }
+
+    @ExceptionHandler(InvalidVersionException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public Map<String, String> invalidVersion() {
+        return Map.of("error", "invalid_version");
     }
 
     @ExceptionHandler(CurrencyMismatchException.class)

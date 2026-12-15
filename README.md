@@ -2,6 +2,24 @@
 
 An idempotent double-entry payment ledger API (Java 17, Spring Boot 3, PostgreSQL, Redis).
 
+## API versioning
+
+A request's version is a date (`YYYY-MM-DD`), taken from the first of:
+
+1. the `Stripe-Version` header;
+2. the default registered for the client named in the `Client-Id` header (`ledger.api.clients`);
+3. the account default (`ledger.api.default-version`).
+
+Only released versions, listed in `ledger.api.versions`, are accepted: any other value in the header
+(an unreleased date, a malformed one) is refused with `400 invalid_version`, as Stripe does. The
+account and client defaults must be released versions, or the application will not start. Every `/v1`
+response names the version applied in its own `Stripe-Version` header. `Client-Id` only selects a default; it is not authentication.
+
+There is one response shape so far, so every version currently behaves the same. The policy for when
+that changes is enforced by
+[`ApiContractTest`](src/test/java/com/paymentledger/version/ApiContractTest.java): adding an optional
+field is not breaking; removing, renaming or retyping a field is.
+
 ## Webhook signatures
 
 Every webhook delivery is signed, so a receiver can check that it came from this service and was not
