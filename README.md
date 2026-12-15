@@ -3,14 +3,16 @@
 An idempotent double-entry payment ledger API, built with Java 17, Spring Boot 3, PostgreSQL and Redis.
 A charge moves money between two accounts by writing a balanced pair of journal entries; retrying it
 with the same `Idempotency-Key` never moves the money twice, even when 50 copies arrive at once. Every
-successful charge also produces a signed webhook that is delivered at least once, with exponential
-backoff and a dead-letter state. It is a portfolio project inspired by Stripe's public engineering
-writing (see [below](#how-this-maps-to-stripes-engineering-writing)), not a payment processor: no cards,
-no fraud scoring, no currency conversion.
+successful charge also produces a webhook event, and when a webhook URL is configured that event is
+signed and delivered at least once, with exponential backoff and a dead-letter state (without a URL,
+events are recorded but not sent). It is a portfolio project inspired by Stripe's public engineering
+writing (see [below](#how-this-maps-to-stripes-engineering-writing)), not production software and not a
+payment processor: no cards, no fraud scoring, no currency conversion. See
+[Scope and known gaps](#scope-and-known-gaps) for what it deliberately leaves out.
 
 ```mermaid
 flowchart LR
-    C["Client"] -->|"POST /v1/charges<br/>Idempotency-Key"| PC["PaymentController<br/>validate, resolve version, hash body"]
+    C["Client"] -->|"POST /v1/charges<br/>Idempotency-Key"| PC["PaymentController<br/>validate, hash body"]
     PC --> IS["IdempotencyService"]
     IS <-->|"SET NX with 10 s TTL<br/>Lua compare-and-delete"| R[("Redis<br/>idempotency lock")]
     IS --> LS["LedgerService"]
@@ -19,7 +21,8 @@ flowchart LR
     WD -->|"signed POST, retries,<br/>then dead letter"| EXT["Receiver URL"]
 ```
 
-The request path is synchronous: Redis only decides whether a duplicate is already in flight, and
+A request interceptor resolves the API version before the controller runs. The request path is
+synchronous: Redis only decides whether a duplicate is already in flight, and
 PostgreSQL decides everything that matters. Webhooks are not sent by the request; the dispatcher reads
 them back out of PostgreSQL.
 
@@ -44,21 +47,27 @@ database barely has to defend anything.
 
 ### Results
 
-Each mode was run 30 times. Every run ended with exactly one transaction.
+Each mode was run 30 times against the final code (webhook outbox included), on JDK 25 on a laptop.
+Every run ended with exactly one transaction, one debit and one credit for the key under test.
 
 | Mode | Responses | Runs | Transactions created |
 |---|---|---|---|
-| Lock on | 1 × `201`, 49 × `409` | 29 | 1 |
-| Lock on | 2 × `201`, 48 × `409` (the second request arrived after the first had finished and replayed it) | 1 | 1 |
-| Lock off | 50 × `201`, all identical | 30 | 1 |
+| Lock on | 1 × `201`, 49 × `409` | 30 of 30 | 1 |
+| Lock off | 50 × `201`, all identical | 30 of 30 | 1 |
+
+An earlier batch of 30 runs, made before webhooks were added, once produced 2 × `201` and 48 × `409`
+in lock-on mode. Both `201`s were the same charge (the test requires identical bodies), so nothing was
+charged twice. It means a second request got through the lock after the first had finished, or Redis
+timed out for it and it ran unlocked; I did not determine which, and it did not recur in the 30 runs
+above.
 
 Both tests together take about 5 s on a laptop and about 10 s on a GitHub Actions runner.
 
 ### What breaks when each layer is removed
 
 A test that cannot fail proves nothing, so the defences were removed one at a time, cumulatively, in a
-throwaway database, and each test mode was run 3 times at each step. The first column of numbers is the
-count of rows actually found in the database afterwards.
+throwaway database, and each test mode was run 3 times at each step. The transaction counts are the number of
+rows actually found in the database afterwards, not what the test's assertion message says.
 
 | Step | Removed | Lock-on run | Lock-off run |
 |---|---|---|---|
@@ -70,9 +79,11 @@ count of rows actually found in the database afterwards.
 What each row shows:
 
 - **Step 1.** The unique constraint alone still prevents a double charge: the database holds one
-  transaction. But 49 clients are answered with an error, because the losing inserts raise an exception
-  instead of being told "already done". `ON CONFLICT DO NOTHING` is what turns a lost race into a clean
-  replay of the winner's response.
+  transaction. But 49 clients are answered with `500`, because each losing insert fails with Spring's
+  `DuplicateKeyException` (PostgreSQL: `duplicate key value violates unique constraint
+  "transactions_idempotency_key_key"`) and nothing catches it. In a run whose server log I read, all 49
+  `500`s carried that exception. `ON CONFLICT DO NOTHING` is what turns a lost race into a clean replay
+  of the winner's response.
 - **Step 2.** Without the constraint there is nothing left to stop duplicates. The lock-off run creates
   up to 49 charges for one key. The lock-on run still passes, which is the point of running both: the lock
   was hiding the missing constraint.
@@ -96,13 +107,16 @@ It also makes every charge update a shared row for hot accounts, serializing wri
 cannot disagree with the entries because it is the entries, and charges to the same account only ever
 append rows. The price is that a read costs a sum over the account's history, which is indexed by
 account and could later be softened with periodic snapshots without changing the model. The journal is
-append-only for the same reason: the application never updates or deletes an entry, so history can be
-audited and a mistake is corrected with a new, opposite entry rather than a rewrite. (A production
-deployment would also grant the application role `INSERT` only on that table; this repository does not
-manage database roles.) Three database-level checks back up the application: `CHECK (amount > 0)`, a
-deferred constraint trigger that rejects any transaction whose debits and credits differ when it
-commits, and that same trigger rejecting later updates or deletes that would unbalance a committed
-transaction. Each has a test that attacks it with raw SQL.
+meant to be append-only, but that is an application-level convention, not something the database
+enforces: the application never updates or deletes an entry, and the intent is that a mistake would be
+corrected with a new, opposite entry rather than a rewrite, so history stays auditable. (There is no
+reversal or refund endpoint yet.) The balance trigger below only checks that debits equal credits; it
+does not stop someone with write access from deleting both legs of a transaction, which leaves the
+books balanced. Actually enforcing append-only would take database grants that give the application's
+role `INSERT` and `SELECT` on the journal and nothing else, and this repository does not manage database
+roles. Two database-level checks do back up the application: `CHECK (amount > 0)`, and a deferred
+constraint trigger that rejects, at commit, any transaction whose debits and credits differ, whether
+the imbalance comes from an insert, an update or a delete. Each has a test that attacks it with raw SQL.
 
 ### Two layers of idempotency: a Redis lock and a database constraint
 
@@ -110,7 +124,7 @@ The unique constraint on `transactions.idempotency_key` is the guarantee. Whiche
 owns the key; every other request finds the row and replays its stored response, or gets `422` if the
 body differs. The row itself is the cache, so there is no expiry to lose a result to. Redis is only an
 optimization in front of it: a `SET NX` with a 10-second TTL turns a duplicate that arrives while the
-first is still running into an immediate `409` instead of 49 more transactions racing to a conflict.
+first is still running into an immediate `409` instead of 49 more inserts racing to a conflict.
 That separation is why the lock fails open. If Redis is down, evicted or slow, charges still happen
 exactly once, just with more contention on the database, and a test with Redis unreachable proves it.
 Treating a lock as the source of correctness would make every Redis hiccup a double-charge risk, since a
@@ -121,14 +135,17 @@ with reordered keys is still recognized as the same request.
 ### Releasing the lock with an atomic compare-and-delete
 
 Each lock holds a random token, and release runs a small Lua script that deletes the key only if it
-still holds that token. Redis executes a script as one uninterrupted step. The tempting alternative,
-`GET` the key, compare in application code, then `DEL`, is wrong because of the gap between the two
-calls. If the first request is slow and its TTL expires, a second request legitimately takes the lock;
-if the first one then finishes and its `DEL` lands after its `GET`, it deletes the second request's lock
-and lets a third in while the second is still working. An unconditional `DEL` has the same problem
-without even the check. The TTL exists so a crashed holder cannot block a key forever, which is exactly
-what makes "the lock I am releasing may no longer be mine" a case that has to be handled, and a test
-covers it.
+still holds that token. Redis runs a script as one uninterrupted step, so the check and the delete
+cannot be pulled apart. The tempting alternative is to `GET` the key, compare in application code, and
+`DEL` it if it matches. That is wrong because of the gap between the two calls: request A `GET`s the key
+and sees its own token; before A's `DEL` arrives, A's TTL expires and request B acquires the lock; A's
+`DEL` then deletes B's lock, and a third request can enter while B is still working. An unconditional
+`DEL` is worse, since it needs no coincidence at all: any holder whose TTL has expired deletes whoever
+holds the lock now. The TTL exists so a crashed holder cannot block a key forever, which is what makes
+"the lock I am releasing may no longer be mine" a case that has to be handled. A test checks that a
+release does not delete a lock another holder now owns, which covers the token comparison. The
+atomicity itself comes from how Redis executes scripts and is not tested directly, because the window
+it closes is too narrow to hit reliably.
 
 ### Webhook events use a transactional outbox
 
@@ -138,9 +155,10 @@ without its event, and never an event for a charge that rolled back. The alterna
 direction: sending the HTTP request before commit announces money movement that may not happen, and
 sending it after commit loses the event if the process dies in between. A separate scheduled dispatcher
 then delivers from the table. It claims one due event at a time with `FOR UPDATE SKIP LOCKED` and a lease,
-so several instances can run without sending an event twice, and it holds no database transaction open
-during the HTTP call. Delivery is at least once, not exactly once: a crash after the receiver answers but
-before the dispatcher records it means a resend. Every attempt carries the same event id so the receiver
+so several dispatchers can run side by side without normally picking the same event, and it holds no
+database transaction open during the HTTP call. (Concurrent dispatchers are tested as four threads in
+one JVM, not as separate instances.) Delivery is at least once, not exactly once: a crash after the receiver answers but
+before the dispatcher records it, or a lease that runs out mid-request, means a resend. Every attempt carries the same event id so the receiver
 can discard repeats. A retry waits `2^attempts` seconds plus 0 to 500 ms of jitter, and the fifth failure
 moves the event to `DEAD_LETTER`, listed by `GET /v1/webhook-events?status=dead_letter`.
 
@@ -161,10 +179,11 @@ URL but no secret, so nothing is ever sent unsigned. Details for receivers are [
 The `Stripe-Version` header is resolved as header, then the client's registered default, then the
 account default. Only versions listed in `ledger.api.versions` are accepted, and anything else, including
 a well-formed date nobody released, is refused with `400 invalid_version`. Accepting any valid date looks
-friendlier but is a trap: a client that mistypes `2026-12-1` or pins a date that never existed would be
-silently served some version it did not choose, and would break later when that guess changes. Refusing
-makes the mistake visible at the first request, and makes "what versions exist" a reviewed list rather
-than an accident of the calendar. Startup also fails if the account default or a client default is not on
+friendlier but is a trap: a client that pins a date that never existed has to be silently mapped to some
+version it did not choose. Today every version behaves identically, so that cost is theoretical here;
+it becomes real once a second response shape exists and an unknown date has to be resolved by guessing.
+Refusing makes the mistake visible at the first request, and makes "what versions exist" a reviewed
+list rather than an accident of the calendar. Startup also fails if the account default or a client default is not on
 the list. [`ApiContractTest`](src/test/java/com/paymentledger/version/ApiContractTest.java) locks in the
 change policy: adding an optional field is not breaking, while removing, renaming or retyping one is.
 
@@ -180,24 +199,47 @@ not reflect how Stripe's systems are implemented internally.
 | [APIs as infrastructure: future-proofing Stripe with versioning](https://stripe.com/blog/api-versioning) | Date-based API versions, pinned per account and overridable per request | `Stripe-Version` resolution, the released-versions list, the backward-compatibility rules in `ApiContractTest` |
 | [Stripe's webhook signature documentation](https://docs.stripe.com/webhooks#verify-manually) | Verifying that a webhook came from the sender and is recent | `Webhook-Signature: t=...,v1=...`, HMAC-SHA256 over the timestamp, a dot and the raw body, the receiver's timestamp tolerance |
 
-## Known limitations
+## Scope and known gaps
+
+This is a portfolio project, deliberately scoped to the ledger, idempotency and webhook-delivery
+problems. It is not production software, and the gaps below are scoping choices rather than oversights:
+each is something you would add before real money flowed through it.
+
+### Deliberately out of scope
+
+- **No authentication or authorization.** Every endpoint is open. In particular
+  `GET /v1/webhook-events` returns event payloads, including charge metadata, to anyone who can reach
+  the server. `Client-Id` only selects a default API version and proves nothing about the caller.
+- **No account-creation endpoint.** Accounts exist only because SQL creates them; the demo uses
+  `scripts/seed-demo.sql`.
+- **Committed dev-only credentials.** `ledger` / `ledger` appears in `docker-compose.yml` and
+  `application.yml`. That is fine for local containers; a deployment would inject real secrets.
+- **No rate limiting.**
+- **Single-node Redis lock with a fixed 10-second TTL.** It is not a distributed lock in the Redlock
+  sense. A request that outlives the TTL, or a Redis failover, can let a duplicate through; the database
+  constraint is what covers that, and is why the lock is only an optimization.
+- **Webhook list capped at 100.** `GET /v1/webhook-events` returns the newest 100 matching events, with
+  no pagination or cursor.
+- **No refunds or reversals, no overdraft check.** Balances may go negative. Append-only is a convention
+  the database does not enforce (see the design decisions).
+- **No database roles, metrics or tracing.**
+- **API versions are all identical.** There is only one response shape so far.
+
+### Webhook delivery limitations
 
 - **One webhook URL.** Events go to the single URL in configuration. There is no per-merchant
   registration.
-- **Serial delivery.** One event is sent at a time per poll, so a slow receiver delays everything behind
-  it (each attempt is bounded by a timeout, 5 s by default).
+- **Serial delivery.** Events are sent one at a time, so a slow receiver delays everything behind it
+  (each attempt is bounded by a timeout, 5 s by default).
 - **No replay endpoint.** The spec lists dead letters but nothing to retry them. To replay one, set its
   `status` to `PENDING`, `attempts` to `0` and `next_retry_at` to `NULL` in SQL.
 - **Out-of-order delivery on retry.** A failed event is retried after later events have already been
   delivered. Receivers should use the event id and `created_at`, not arrival order.
-- **Smaller gaps.** There is no authentication (`Client-Id` only selects a default version). There is a
-  single webhook secret with no rotation overlap. Balances may go negative; there is no overdraft check.
-  Charges made before webhooks were added have no events. All versions currently behave identically,
-  because there is only one response shape so far.
+- **One signing secret.** There is no overlap period for rotating it.
 
 ## Running locally
 
-You need JDK 17 and Docker. PostgreSQL and Redis run in containers on ports 5433 and 6380 (not the
+You need JDK 17 or newer and Docker. The project targets Java 17, and CI builds and tests it on Temurin 17; the full suite also passes on JDK 25. PostgreSQL and Redis run in containers on ports 5433 and 6380 (not the
 defaults, to avoid clashing with local installs; set `LEDGER_DB_PORT` and `LEDGER_REDIS_PORT` to change
 them).
 
@@ -206,6 +248,8 @@ docker compose up -d --wait     # PostgreSQL 17 (ledger and ledger_test database
 ./mvnw verify                   # build and run every test, including the concurrency test
 ./mvnw spring-boot:run          # start the API on http://localhost:8080
 ```
+
+The commands below are for bash (Git Bash, macOS, Linux); PowerShell equivalents follow them.
 
 Try it with the demo accounts:
 
@@ -233,6 +277,19 @@ To receive webhooks, set both variables before starting the API:
 export LEDGER_WEBHOOK_URL=http://localhost:9000/hooks
 export LEDGER_WEBHOOK_SECRET=$(openssl rand -hex 32)
 ```
+
+On Windows PowerShell, the differences are:
+
+```powershell
+.\mvnw verify                                   # and .\mvnw spring-boot:run
+Get-Content scripts\seed-demo.sql | docker compose exec -T postgres psql -U ledger -d ledger
+curl.exe localhost:8080/v1/accounts/acc_22222222-2222-2222-2222-222222222222/balance   # curl.exe, not curl
+$env:LEDGER_WEBHOOK_URL = 'http://localhost:9000/hooks'
+$env:LEDGER_WEBHOOK_SECRET = 'any-long-random-string'
+```
+
+For the `POST /v1/charges` example, put the JSON in a file and pass it with `curl.exe ... -d '@charge.json'`,
+because PowerShell's quoting breaks inline JSON.
 
 CI (`.github/workflows/ci.yml`) runs `./mvnw verify` on every push against PostgreSQL and Redis service
 containers configured like `docker-compose.yml`.
